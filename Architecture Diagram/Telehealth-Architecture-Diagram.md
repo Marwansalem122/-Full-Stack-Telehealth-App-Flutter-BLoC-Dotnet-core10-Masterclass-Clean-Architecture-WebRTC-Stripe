@@ -1,9 +1,53 @@
 # AI Telehealth Platform — Architecture Diagram (Detailed Reference)
 
-**System Design Series · Document 2 of 5** (ERD → **Architecture** → Sequence Diagrams → API Contract → Security Deep-Dive)<br>**Updated:** Added Section 4.5 (Module Communication) — enforces the Modular Monolith via separate per-module projects (not just folders), locks in `Send()` vs `Publish()` convention (direct-call semantics for anything requiring consistency, events only for genuinely-losable side effects), reaffirms no message broker inside the monolith, and documents the microservice-extraction path; added scoped offline caching for the "My Appointments" screen (Hive, cache-aside, display-only — never used for actions like Join Call/Cancel); Replaced Stripe-only payments with `IPaymentProvider` abstraction (Stripe/Regional, per consultant country); Admin Dashboard elevated to v1.5 (Angular)
-**Stack:** ASP.NET Core 10 (Clean Architecture, CQRS/MediatR) + Flutter (Clean Architecture, BLoC)
+**System Design Series · Document 2 of 5** (ERD → **Architecture** → Sequence Diagrams → API Contract → Security Deep-Dive)<br>**Updated:** 🔁 **Architecture changed from Modular Monolith to Microservices** — six services (Identity, Profiles, Scheduling, Payments, Communication, AI) behind an API Gateway, with a message broker and Outbox/Inbox messaging. Decision record: README §1.1. Sections 4, 4.5, 5, 15, 20, 21 and 23 were rewritten; Sections 6–13 and 16–18 are annotated with the service that owns them. Earlier notes still apply inside their services: scoped offline caching for the "My Appointments" screen (Section 3), the `IPaymentProvider` abstraction (Section 10), and the minimal Angular admin dashboard (v1.5).
+**Stack:** ASP.NET Core 10 (Clean Architecture inside each service, CQRS/MediatR in-process) + Flutter (Clean Architecture, BLoC) + Angular (admin) + RabbitMQ + SQL Server.
 
-![Architecture Diagram](./architecture-diagram.png)
+> The earlier PNG showed a single "API" box and no longer matches the design, so it is replaced by the Mermaid diagrams below (Section 21 has the deployment view). The old `architecture-diagram.png` / `deployment-diagram.png` files are obsolete and can be deleted.
+
+### Logical architecture
+
+```mermaid
+flowchart TB
+  subgraph clients["Clients"]
+    PF["Flutter app — Patient flavor"]
+    CF["Flutter app — Consultant flavor"]
+    AD["Angular admin dashboard (v1.5)"]
+  end
+  GW["API Gateway (YARP)<br/>routing · JWT validation · rate limiting<br/>correlation ID · response composition"]
+  PF --> GW
+  CF --> GW
+  AD --> GW
+  subgraph services["Services — one database each"]
+    ID["Identity"]
+    PR["Profiles"]
+    SC["Scheduling"]
+    PY["Payments"]
+    CM["Communication<br/>SignalR hub · FCM"]
+    AI["AI"]
+  end
+  GW --> ID
+  GW --> PR
+  GW --> SC
+  GW --> PY
+  GW --> CM
+  GW --> AI
+  BR[("Message broker (RabbitMQ)<br/>Outbox → broker → Inbox")]
+  ID -. events .-> BR
+  PR -. events .-> BR
+  SC -. events .-> BR
+  PY -. events .-> BR
+  CM -. events .-> BR
+  AI -. events .-> BR
+  SC -- "sync (internal): create payment" --> PY
+  CM -- "sync (internal): JoinCall" --> SC
+  AI -- "sync (internal): fetch chat" --> CM
+  PY --> PSP["Stripe / regional gateway"]
+  AI --> LLM["LLM provider via IAIService"]
+  CM --> FCM["Firebase FCM"]
+  ID --> MAIL["Email provider"]
+  PF <-. "WebRTC media (P2P, STUN/TURN)" .-> CF
+```
 
 ---
 
@@ -17,6 +61,8 @@ These two diagrams answer two completely different questions:
 In short: the ERD tells you the shape of the data; the architecture diagram tells you the shape of the system. Both are needed, and they should stay consistent with each other — for example, the Architecture Diagram says "there is a relational database," and the ERD says "here is exactly what that database looks like."
 
 ## 2. The Big Picture
+
+> 🔁 The topology is the six-service diagram in the header; this section's reasoning about the *why* of each component still applies per service.
 
 The diagram above is the final, agreed architecture for v1. Before breaking it down piece by piece, here is the reasoning behind why each component exists — understanding the *why* matters far more than memorizing the picture.
 
@@ -123,70 +169,116 @@ Native Plugin (Kotlin / Swift)
 
 ---
 
-## 4. ASP.NET Core 10 API (Application Layer)
+## 4. Backend Services (Application Layer)
 
-This is the heart of the system. Every client — Patient flavor, Consultant flavor — talks only to this API. It owns:
+The backend is **six services behind one gateway** (README §1.1). Each service owns its data, exposes its own API, and is internally structured with Clean Architecture (Domain / Application / Infrastructure / API) and CQRS/MediatR. MediatR is an *in-process* tool for a service's own handlers; it is never used to talk to another service.
 
-- Authentication & Authorization
-- Appointments & Scheduling
-- Payments
-- Consultations
-- Chat (persistence side)
-- Notifications
-- AI orchestration
+| Service | Owns | Main responsibilities |
+|---|---|---|
+| **Identity** | Users, refresh/reset tokens, failed logins | Registration, login, refresh rotation + reuse detection, email verification, password reset/change, lockout, JWT issuing (RS256 + JWKS), auth emails |
+| **Profiles** | Consultant and patient profiles | Profile CRUD, consultant search, `IsVerified`, `Country`, `TimeZoneId`, admin verification |
+| **Scheduling** | Availability, appointments, consultations | Availability, booking (filtered unique indexes), cancellation, JoinCall arrival/start, no-show detection, `PendingPayment` expiry + reconciliation |
+| **Payments** | Payments, payout ledger, webhook events, consultant payment accounts | `IPaymentProvider` (Stripe/Regional), webhooks, refunds, payouts, earnings, admin ledger settlement, consultation price |
+| **Communication** | Chat, notifications, device tokens | SignalR hub (chat, WebRTC signaling, real-time notifications), FCM push, notification creation |
+| **AI** | AI jobs, AI summaries | Symptom check, doctor recommendation, summarization pipeline (`IAIService`) |
 
-A single giant controller handling all of this would be unmanageable. Instead, the API is organized into feature modules, and each module internally follows Clean Architecture (Data / Application / Domain / Presentation), consistent with how the Restaurants API and Safaria backend were already structured:
+**Repository layout (each service is a small solution built from the same template):**
 
 ```
-ASP.NET Core
-├── Auth
-├── Users
-├── Patients
-├── Consultants
-├── Appointments
-├── Consultations
-├── Payments
-├── Chat
-├── Notifications
-└── AI
+src/
+├── gateway/                       (YARP)
+├── services/
+│   ├── identity/        Identity.Domain · .Application · .Infrastructure · .Api
+│   ├── profiles/        ...
+│   ├── scheduling/      ...
+│   ├── payments/        ...
+│   ├── communication/   ...
+│   └── ai/              ...
+└── building-blocks/
+    ├── Contracts/       event + DTO definitions only (no business logic)
+    └── Messaging/       outbox relay, inbox helper, correlation-ID propagation
 ```
 
-This is what's meant by a **Modular Monolith**: one deployable application, but internally organized as clearly separated modules — giving most of the maintainability benefits of microservices without the operational overhead of running and coordinating several separate services. That overhead is explicitly not worth taking on for this project (see Section 15).
+The single-solution scaffold written earlier (Domain / Application / Infrastructure / Api) becomes the template for each service; its entities are redistributed according to the ownership table in `ERD_complete.md` (v1.8).
 
 ---
 
-## 4.5. Module Communication — Enforcement, Not Just a Folder Structure
+## 4.5. Service Communication — Sync, Async, Outbox/Inbox, Replicas
 
-The folder layout above is necessary but not sufficient for a real Modular Monolith — a set of folders inside one project doesn't stop one module's handler from directly querying another module's `DbSet` or repository, which quietly turns "modular" into "grouped" (all the coupling risk of a plain monolith, none of the enforced boundaries). Three concrete rules close that gap:
+This section replaces the old "Module Communication" rules (`Send()` vs `Publish()`, no broker). Those rules assumed one process and one database; neither holds any more.
 
-**1. Enforcement is structural, not a convention to remember.** Each module (`Auth`, `Appointments`, `Payments`, `Chat`, `Notifications`, `AI`) is its own C# class library project, referencing only `Domain` and a shared `Contracts` project — never another module's project directly. A module that needs something from another module depends on that module's public interface (exposed via `Contracts`), never its internals. The compiler enforces this, not code review discipline. This is deliberately the same shape a future microservice extraction would need — turning one module into a standalone service later is a matter of giving it its own process and a network boundary, not restructuring its internals from scratch.
+**When a call is synchronous vs asynchronous**
 
-**2. Cross-module calls use MediatR `Send()`, not `Publish()`, for anything that must be consistent.** MediatR offers two distinct mechanisms that are easy to conflate:
-- **`Send()` (`IRequest`)** — exactly one handler, executed synchronously, awaited by the caller, failure propagates back to the caller. This is a direct call in spirit — the mediator just avoids a hard project reference to the concrete handler.
-- **`Publish()` (`INotification`)** — zero-to-many handlers, fire-and-forget by default, and **without an Outbox Pattern, a published event is lost if the process crashes between commit and dispatch.**
+| Use | Mechanism | Examples |
+|---|---|---|
+| The caller needs the answer *now* to respond to the user | Internal HTTP (`/internal/*`, never routed by the Gateway, service-token authenticated) | Scheduling → Payments "create or get payment" (returns the client secret); Communication → Scheduling `JoinCall`; AI → Communication "fetch chat messages for this consultation" |
+| Something happened and others may react | Event through the broker | `PaymentSucceeded`, `AppointmentConfirmed`, `ConsultationCompleted`, `ConsultantProfileChanged` |
 
-  This project already made this exact call once, before naming it as a general rule: `AIJob` creation is transactional (created in the same DB transaction as `CompleteConsultation`), not event-published, precisely because an event-based approach only pays off with an Outbox Pattern — explicitly out of scope for v1 (Requirements Document, Section 3.5). The same reasoning generalizes:
-  - **Use `Send()`** for any cross-module effect that must happen — e.g., `Payment confirmed → CreateNotificationCommand`. This keeps the decoupling benefit (the Payments module doesn't reference the Notifications module's concrete handler class) without losing transactional safety.
-  - **Reserve `Publish()`** for effects where occasional loss is genuinely acceptable (e.g., analytics/telemetry events) — never for anything the system's correctness depends on, unless an Outbox Pattern is added first (a deliberate v2 decision, not a default).
+**Outbox + Inbox (at-least-once delivery, idempotent effect)**
 
-**3. No message broker inside the monolith.** A broker (RabbitMQ, Azure Service Bus) solves communication *between separate processes* — inside one process, in-process `Send()`/`Publish()` is faster, simpler, and has nothing left to gain from a broker's guarantees. This is the same reasoning already documented in Section 20 ("Message Queue — A Future Evolution Path, Not a v1 Component") — restated here specifically to rule out the version of this idea that sounds appealing at first ("just use a broker for inter-module messages even though it's all one process") but adds real operational cost (running the broker, handling its connection failures, serializing messages) for zero benefit while everything still lives in a single deployable.
+```mermaid
+sequenceDiagram
+    participant A as Publishing service
+    participant DBA as Its database
+    participant R as Outbox relay (inside the same service)
+    participant B as Broker
+    participant C as Consuming service
+    participant DBB as Its database
 
-**Migration path, if a module is ever extracted into a real microservice:** because module boundaries are already project-level and communication already goes through defined interfaces rather than ambient access to another module's data, extraction is: give the module its own process, replace its in-process `Send()` calls from other modules with an HTTP/gRPC client (or, at that point, a message broker becomes genuinely justified), and give it its own database schema if it doesn't already have one. The Modular Monolith is deliberately structured so this is an extraction, not a rewrite — but it is also deliberately **not** done preemptively: this project follows "monolith first," splitting out a service only once a specific module proves it needs independent scaling or a separate team boundary, not on a schedule (see Section 15, "What This Diagram Deliberately Leaves Out," for the same reasoning applied to Kubernetes/microservices generally).
+    A->>DBA: BEGIN TX — state change + INSERT outbox row
+    A->>DBA: COMMIT
+    R->>DBA: poll unsent outbox rows
+    R->>B: publish (MessageId, CorrelationId)
+    R->>DBA: mark row sent
+    B->>C: deliver (at-least-once)
+    C->>DBB: BEGIN TX — INSERT inbox(MessageId)
+    alt MessageId already processed
+        DBB-->>C: unique violation → skip
+    else first delivery
+        C->>DBB: apply the effect
+    end
+    C->>DBB: COMMIT
+    C-->>B: ack
+```
+
+- **The event cannot be lost once the state change commits** (same transaction as the outbox row), and **a redelivered event cannot apply twice** (inbox unique `MessageId`, written in the same transaction as the effect). This is the mechanism behind every former "single transaction" in the earlier design.
+- **Ordering is not guaranteed globally.** Events carry a version or `OccurredAt`; consumers that maintain replicas ignore anything older than what they already hold.
+- **Failures:** retry with backoff, then a dead-letter queue. Alert on the *age* of the oldest unsent outbox row and of the DLQ, not only on counts.
+- **No distributed transactions (no 2PC/MSDTC).** Multi-service workflows are sagas with compensating actions (README §1.1: booking, cancellation/refund, no-show, completion → AI, orphaned-payment compensation).
+
+**Local replicas (read models used only for gating)**
+
+- `Scheduling.ConsultantSnapshot` — `IsVerified`, `TimeZoneId`, `Country` (from Profiles events) and `PaymentAccountReady` (from Payments events), so booking never calls two other services per request.
+- `Communication.AppointmentAccess` — participants and status (from Scheduling events), so authorizing a chat message never needs a cross-service call.
+- A replica is **never the source of truth**: it can gate or reject, but the owning service makes the final decision. Each replica must be rebuildable (an internal "dump current state" endpoint or a replay) for new deployments and recovery.
+
+**Trade-off stated plainly:** replicas and sagas mean short windows of inconsistency (for example a payment recorded as paid while the appointment is still `PendingPayment`). They are handled with reconciliation jobs and explicit UI states ("confirming payment"), not hidden.
 
 ---
 
-## 5. SQL Server (Primary Database)
+## 5. Databases (One per Service)
 
-The system's single source of truth for durable data: Users, PatientProfiles, ConsultantProfiles, Appointments, Consultations, Payments, ChatMessages, AISummaries, AIJobs, Notifications, RefreshTokens, StripeWebhookEvents, and PayoutLedgerEntries. This maps directly onto the ERD built earlier — the relationship between the two documents is simple:
+There is no single "primary database" any more. Each service owns a separate SQL Server database with its **own login**, and no service queries another service's tables or joins across databases.
 
-```
-Architecture Diagram says:  "there is a relational database."
-ERD says:                   "here is exactly what that database looks like."
-```
+| Database | Tables (see `ERD_complete.md` v1.8) |
+|---|---|
+| `identity` | Users, RefreshTokens, PasswordResetTokens, FailedLoginAttempts, outbox/inbox |
+| `profiles` | ConsultantProfiles, PatientProfiles, outbox/inbox |
+| `scheduling` | AvailabilitySlots, Appointments, Consultations, ConsultantSnapshot, outbox/inbox |
+| `payments` | Payments, PayoutLedgerEntries, StripeWebhookEvents, ConsultantPaymentAccounts, outbox/inbox |
+| `communication` | ChatMessages, Notifications, UserDeviceTokens, AppointmentAccess, outbox/inbox |
+| `ai` | AIJobs, AISummaries, outbox/inbox |
+
+- Foreign keys that cross a service boundary are **plain IDs without constraints**; integrity comes from events and from the owning service.
+- Each service owns its own EF Core migrations and deploys them independently.
+- For v1 all six databases can live on one SQL Server instance (separate logins keep the boundary honest); moving a database to its own instance later is a connection-string change.
+- Reports or screens that need data from several services use API composition at the Gateway, not cross-database queries.
 
 ---
 
 ## 6. Redis — Optional in v1
+
+> 🔁 Still optional in v1. If added, it is a per-service cache and the SignalR backplane for the Communication service only — never a shared data store between services.
 
 **Redis is not a replacement for SQL Server.** It serves a different purpose: fast, ephemeral data. In this project it would be used for two things:
 
@@ -199,11 +291,13 @@ Flutter ────┼── API #2
             └── API #3
 ```
 
-> Since v1 runs on a single instance, Redis is deliberately deferred rather than added "because production systems have it." This is a documented decision, not an oversight — see the Requirements Document, Section 8 ("Decisions Made") and Section 6 ("Later — v2+").
+> Since v1 runs each service as a single instance, Redis is deliberately deferred rather than added "because production systems have it." This is a documented decision, not an oversight — see the Requirements Document, Section 8 ("Decisions Made") and Section 6 ("Later — v2+").
 
 ---
 
 ## 7. Background Workers
+
+> 🔁 Each worker runs inside the service that owns its data: no-show detection and `PendingPayment` expiry/reconciliation in Scheduling, the `AIJob` processor in AI, stale device-token cleanup in Communication, and an outbox relay in every service.
 
 Not everything the API does should happen synchronously inside an HTTP request. The clearest example in this system is generating an AI consultation summary — a slow, unreliable, external-dependency call that should never block a client waiting on a response.
 
@@ -231,6 +325,8 @@ Process, retry on failure, persist result, notify
 
 ## 8. AI Job — Why the Pipeline is Designed This Way
 
+> 🔁 Lives in the **AI service**. The job is created when AI consumes `ConsultationCompleted` (Outbox/Inbox) instead of inside the completion transaction — README §3.5. Claim, retry, and the summary-plus-completion transaction are unchanged and local to AI.
+
 The ERD already has an **AIJob** entity, which means the system was designed from the start to treat AI processing as its own asynchronous unit of work, not something bolted onto a controller:
 
 ```
@@ -255,6 +351,8 @@ This is a deliberately better design than a naive **Controller → OpenAI** call
 
 ## 9. AI Service — The Abstraction Layer
 
+> 🔁 `IAIService` and the provider live **inside the AI service only**; no other service knows which LLM is used.
+
 The Application layer never talks to OpenAI directly. It talks to an interface:
 
 ```
@@ -269,6 +367,8 @@ The rest of the application only ever calls something like `GenerateSummary(...)
 ---
 
 ## 10. Payments — `IPaymentProvider` Abstraction (Stripe + Regional)
+
+> 🔁 Owned entirely by the **Payments service**, including `ConsultantPaymentAccounts` and webhook handling. Scheduling never calls Stripe or the regional gateway; it asks Payments, and learns the outcome through `PaymentSucceeded` / `PaymentFailed`.
 
 > **⚠️ Revised (README v19):** the original version of this section assumed Stripe handles every payment. It can't — **Stripe Connect does not support payouts to Egypt**, and this platform's actual launch market is Egypt + the Arab world first. The API talks to an abstraction, not to Stripe directly, exactly the same pattern already used for `IAIService` — swap the concrete provider without touching business logic.
 
@@ -329,11 +429,13 @@ The Regional payout path above has no automated settlement — something has to 
 - View pending `PayoutLedgerEntries`, grouped by consultant
 - Mark a batch as settled after the admin performs the transfer outside the system
 - Manual `ConsultantProfile.IsVerified` toggle (already a v1 requirement with no UI until now)
-- **Stack: Angular** — a separate project/repo from the Flutter apps and the ASP.NET Core API, talking to the same API Contract (no admin-specific backend fork)
+- **Stack: Angular** — a separate project/repo from the Flutter apps and the backend services, talking to the same API Contract **through the Gateway** (no admin-specific backend fork; its admin endpoints are served by Payments and Profiles)
 
 ---
 
 ## 10.5. Email Service (SendGrid / AWS SES)
+
+> 🔁 Used by the **Identity service** for verification and reset emails, so raw tokens never cross a service boundary or sit in an outbox row. Notification emails, if ever added, belong to Communication.
 
 The system requires transactional email for two security-critical flows:
 - **Email Verification** — sent automatically on registration
@@ -358,7 +460,9 @@ Email Service (SendGrid / AWS SES / Mailgun)
 
 ## 11. WebRTC — A Fundamentally Different Kind of Connection
 
-This part deserves special attention because it breaks the usual client-server-client pattern. The actual audio/video media must **not** flow through the ASP.NET Core API:
+> 🔁 Signaling is served by the **Communication service's hub**. `JoinCall` calls Scheduling synchronously because it writes the arrival timestamps and may start the call; media still never touches any service.
+
+This part deserves special attention because it breaks the usual client-server-client pattern. The actual audio/video media must **not** flow through any backend service or the Gateway:
 
 **Wrong (inefficient — API becomes a media relay):**
 ```
@@ -396,6 +500,8 @@ Direct WebRTC connection (STUN, or TURN as fallback)
 
 ## 12. SignalR — Real-Time Delivery
 
+> 🔁 The hub lives in the **Communication service**. Chat authorization uses the local `AppointmentAccess` replica, and persistence goes to the `communication` database.
+
 SignalR is the backbone for both chat and WebRTC signaling. For a chat message specifically:
 
 ```
@@ -427,6 +533,8 @@ Broadcast in real time -> Consultant
 ---
 
 ## 13. Notifications
+
+> 🔁 **Communication** consumes domain events and creates notifications (persist first, then deliver). Other services publish events; they never create notifications directly.
 
 There are two notification channels, serving different purposes:
 
@@ -464,34 +572,16 @@ An architecture diagram answers one question: **"what is the system made of?"** 
 
 ## 15. What This Diagram Deliberately Leaves Out
 
-None of the following are recommended right now — not because they're bad technologies, but because adding them without a real, present need is premature complexity for a learning project:
+Microservices, a message broker, and an API gateway are now **in scope** (README §1.1). What remains out of scope for v1, and why:
 
-- Kubernetes
-- Kafka
-- Microservices
-- RabbitMQ / message brokers
-- Multiple databases
-- API Gateway
-- Load Balancer
-- Redis Cluster
-
-The goal for v1 is a **Production-Ready Modular Monolith** — a design that's not so simple it skips real system-design learning, and not so over-engineered that time gets spent on infrastructure instead of backend architecture:
-
-```
-Flutter (Patient flavor / Consultant flavor)
-    │
-    ├── Dart Layer (UI, BLoC, Domain, API Client, SignalR Client)
-    └── Native Layer (Kotlin/Swift — WebRTC, Crypto, CallKit, FCM Handler)
-    │
-ASP.NET Core Modular Monolith
-    │
-SQL Server
-    │
-Background Worker
-
-  + SignalR, FCM (Push), IPaymentProvider (Stripe/Regional), WebRTC Signaling, AI Provider, Email Service
-  + Redis (only once there's a real, present need for it)
-```
+- **Kubernetes / service mesh.** Docker Compose is enough for six services at this scale; orchestration is added when there is an operational need, not for the résumé line.
+- **Kafka / event-streaming platforms.** RabbitMQ covers the needs here (work queues, fan-out events). Nothing requires long-term event replay.
+- **Event sourcing and separate read databases.** CQRS here means command/query handlers inside a service; there is no separate read store.
+- **Multiple database engines.** SQL Server for every service in v1; polyglot persistence needs a demonstrated reason.
+- **Distributed transactions (2PC / MSDTC).** Never. Sagas with compensation only.
+- **More than six services.** Splitting further (for example, a separate Notifications or Search service) needs evidence, not symmetry.
+- **Multi-region deployment, active-active databases.**
+- **A shared database "for convenience".** The boundary is the point of this architecture; a shared schema would be a distributed monolith.
 
 ---
 
@@ -532,7 +622,7 @@ Token Rotation + Reuse Detection
 - **Reuse detection** — if an attacker uses a stolen token *after* the legitimate user has already rotated it, the system detects this (the token is now marked revoked) and deletes **all** tokens in that family. Both attacker and legitimate user are forced to re-login — the legitimate user will notice and can secure their account.
 - **Family binding** — all tokens from the same initial login share a `FamilyId`, enabling the nuclear option above.
 
-No external Auth Server is needed for this. ASP.NET Core's own Identity + JWT handling is sufficient for v1 — this is purely about making an already-decided flow visible in the diagram, not a new component.
+🔁 **The Identity service is the auth server** (still in-house; no external identity provider). It signs access tokens with an asymmetric key (RS256) and publishes a JWKS endpoint; the Gateway and every service validate tokens **offline** against the published public keys. Key rotation means publishing the new key alongside the old one for one token lifetime. The earlier HS256 shared secret is retired: it would have to be copied into every service, and any compromised service could then mint valid tokens for any user. Refresh-token rotation and reuse detection are unchanged and live entirely inside Identity.
 
 ---
 
@@ -569,6 +659,8 @@ The security design follows a layered approach, consistent with the Security Dee
 
 ## 17. Observability (v1 Baseline)
 
+> 🔁 In a distributed system this is a v1 requirement, not a nice-to-have: a correlation ID on every HTTP request and every message, OpenTelemetry traces across Gateway → services → broker, structured logs that carry the correlation ID, per-service health checks, and alerts on outbox/DLQ age.
+
 If the goal is learning patterns that transfer to real production work, this is arguably the most valuable addition — and the easiest to skip by accident:
 
 ```
@@ -593,6 +685,8 @@ The concept mattering more than the specific tool is the point — the system sh
 ---
 
 ## 18. Notification Channel Abstraction (v1: SignalR + FCM)
+
+> 🔁 Implemented inside the **Communication service**.
 
 Notifications in v1 use **both** channels — not one or the other. The abstraction was designed from the start to support multiple channels:
 
@@ -649,50 +743,57 @@ This is documented here only so the shape is known in advance — it is **not** 
 
 ---
 
-## 20. Message Queue — A Future Evolution Path, Not a v1 Component
+## 20. Message Broker — Core Component (Outbox/Inbox)
 
-The current pipeline —
+Earlier versions called a queue "a future evolution path, not a v1 component". With six services that is no longer true: asynchronous events are how services react to each other.
 
-```
-ASP.NET Core
-      ↓
-Hosted BackgroundService
-      ↓
-AIJob
-```
-
-— is the right fit for v1, and matches the existing decision to avoid Hangfire or a message broker for now (Requirements Document, Section 8). If AI workload ever grows large enough to need real queuing/distribution:
-
-```
-API
- ↓
-Queue (RabbitMQ / Azure Service Bus / SQS, depending on environment)
- ↓
-Worker
- ↓
-AI
-```
-
-This is a **later evolution path**, not a v1 component — recorded here so the migration direction is clear if it's ever needed, without pulling the infrastructure in early.
+- **Broker:** RabbitMQ. Each publishing service owns a topic exchange; each consuming service owns its queues, each with a dead-letter queue.
+- **Library:** not chosen yet. Verify MassTransit's current licensing before committing; Wolverine and Rebus are alternatives, and a hand-written outbox relay is a valid learning exercise. Whatever is chosen must provide: transactional outbox, inbox/deduplication, retry with backoff, dead-lettering, and correlation-ID propagation.
+- **Contracts:** event types live in `building-blocks/Contracts`. Changes are **additive only** (new optional fields); a breaking change means a new event name/version published alongside the old one until all consumers move.
+- **Delivery semantics:** at-least-once everywhere; consumers are idempotent (Section 4.5).
+- **Testing:** integration tests run against real RabbitMQ and SQL Server containers; consumer-driven contract tests are a later hardening step.
 
 ---
 
 ## 21. Deployment Architecture (Separate from Logical Architecture)
 
-Everything above is the **Logical Architecture** — what the system is made of and how components communicate. A full system-design pass also benefits from a small, separate **Deployment Architecture** diagram — how those same components actually get deployed and run:
-
-![Deployment Architecture](./deployment-diagram.png)
-
-The same modular monolith is deployed as a single instance in v1 across three environments:
-
+```mermaid
+flowchart LR
+  NET["Internet / NAT / Firewalls"] --> GW["API Gateway :443"]
+  subgraph compose["Docker Compose network (internal)"]
+    GW --> ID["identity"]
+    GW --> PR["profiles"]
+    GW --> SC["scheduling"]
+    GW --> PY["payments"]
+    GW --> CM["communication"]
+    GW --> AI["ai"]
+    SQL[("SQL Server<br/>6 databases · 6 logins")]
+    RMQ[("RabbitMQ")]
+    ID --- SQL
+    PR --- SQL
+    SC --- SQL
+    PY --- SQL
+    CM --- SQL
+    AI --- SQL
+    ID -. events .- RMQ
+    PR -. events .- RMQ
+    SC -. events .- RMQ
+    PY -. events .- RMQ
+    CM -. events .- RMQ
+    AI -. events .- RMQ
+  end
+  OBS["OpenTelemetry collector + trace/log backend"]
+  GW -.-> OBS
+  PY --> PSP["Stripe / regional gateway"]
+  AI --> LLM["LLM provider"]
+  CM --> FCM["Firebase FCM"]
+  PF["Mobile apps"] <-. "WebRTC media (P2P, STUN/TURN)" .-> PF2["Mobile apps"]
 ```
-Environment
-├── Development   (local / debug builds)
-├── Staging       (pre-release testing)
-└── Production    (live users)
-```
 
-Keeping this diagram separate from the logical one matters: the *logical* architecture (modules, data flow, abstractions) stays the same across environments — only *how* and *where* it's deployed changes. Conflating the two makes both diagrams harder to read.
+- **Only the Gateway is reachable from outside.** `/internal/*` routes and every database/broker port are internal to the Compose network.
+- **Environments** (Development / Staging / Production) run the same topology as separate, unconnected deployments with their own databases and broker.
+- **Redis** is still optional (Section 6); **Kubernetes** is still out of scope (Section 15).
+- **Webhooks** (Stripe, regional gateway) enter through the Gateway and are routed to Payments; the signature is verified by Payments, not by the Gateway.
 
 ---
 
@@ -715,26 +816,21 @@ In both cases, ASP.NET Core never carries the audio/video itself — its only ro
 
 ---
 
-## 23. Updated Assessment
+## 23. Trade-offs Accepted and How They Are Mitigated
 
-Rating the architecture as it now stands, purely from a "learning production-grade system design" lens: **8.5–9/10.**
+The previous version of this section rated the monolith design. That rating no longer applies. These are the costs of the microservices decision and the mitigation for each:
 
-The gap was never a missing *technology* — it was under-specifying a few *concerns*:
-
-- 🔐 Authentication / Authorization flow — now explicit (Section 16)
-- 📊 Observability — now included as a v1 baseline (Section 17)
-- 📬 Notification channel abstraction — documented as a future-ready shape (Section 18)
-- 📁 Storage — explicitly deferred, not added prematurely (Section 19)
-- 🚀 Queue — documented as a future evolution path, not a v1 component (Section 20)
-- 🌐 Deployment architecture — now a separate diagram (Section 21)
-- STUN vs. TURN — made explicit (Section 22)
-
-The things still deliberately excluded remain the same, and for the same reason: **Kubernetes, Kafka, RabbitMQ, Microservices, API Gateway, Load Balancer, Redis Cluster.** The project's own decision — a v1 Production-Ready Modular Monolith — hasn't changed; these additions sharpen it rather than complicate it.
+| Trade-off | Mitigation |
+|---|---|
+| Short inconsistency windows (payment paid, appointment still `PendingPayment`) | Reconciliation job in Scheduling; expiry job checks payment status first; UI shows a "confirming payment" state |
+| Lost or duplicated messages | Transactional Outbox + idempotent Inbox; dead-letter queues; alerts on message age |
+| Harder debugging across services | Correlation ID everywhere + OpenTelemetry tracing (Section 17) |
+| Hot-path cross-service reads | Local replicas used only for gating (Section 4.5) |
+| Contract drift between services | Shared `Contracts` package, additive-only changes, contract tests later |
+| Slower local development and testing | Docker Compose for the whole stack; containerized integration tests per service |
+| Operational overhead | Capped at six services, Compose only, no Kubernetes (Section 15) |
+| Booking now depends on Payments being up | `503` instead of a half-created payment; the idempotent retry resumes cleanly |
 
 ---
 
 **Next in the System Design series:**
-1. The full **API Contract** — endpoint list, request/response shapes, validation, authorization, status codes, and SignalR Hub contracts.
-2. The **`IAIService` interface contract** — internal abstraction signatures and DTOs, separate from the public API surface.
-3. **Chat encryption decision** — application-layer vs. SQL Server column-level encryption.
-4. **Implementation** — begin coding against the finalized contracts above.

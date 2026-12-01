@@ -1,8 +1,8 @@
 # AI Telehealth Platform — Security & Authentication Deep-Dive
 
 **System Design Series · Document 5 of 5** (ERD → Architecture → Sequence Diagrams → API Contract → **Security Deep-Dive**)
-**Stack:** ASP.NET Core 10 (Clean Architecture, CQRS/MediatR) + Flutter (Clean Architecture, BLoC)
-**Status:** v1 — closes the authentication/security gaps identified post-API-Contract: Forgot/Reset Password, Email Verification, Change Password, Password Policy, Refresh Token Security, Account Lockout/Brute-force Protection
+**Stack:** ASP.NET Core 10 services (Clean Architecture, CQRS/MediatR) behind a YARP gateway + RabbitMQ + Flutter (Clean Architecture, BLoC)
+**Status:** v2 — 🔁 محدَّث لمعمارية الـ Microservices (README §1.1): نظام الـ auth بالكامل داخل خدمة **Identity**، الـ rate limiting الأول في الـ **Gateway**، التوقيع بـ RS256 + JWKS بدل HS256، وقسم جديد (§8.6) للأمان بين الخدمات. السابق (v1) — closes the authentication/security gaps identified post-API-Contract: Forgot/Reset Password, Email Verification, Change Password, Password Policy, Refresh Token Security, Account Lockout/Brute-force Protection
 
 ---
 
@@ -244,10 +244,10 @@ sequenceDiagram
 
 | العملية | النقطة التي يُمنع فيها |
 |---|---|
-| **حجز موعد** | `POST /appointments` — يُرجع `403 Forbidden` مع `detail: "Email verification required"` |
+| **حجز موعد** | `POST /appointments` (خدمة **Scheduling**) — يقرأ الـ claim `emailConfirmed` من الـ JWT ويُرجع `403 Forbidden` مع `detail: "Email verification required"`. 🔁 الـ claim يتحدّث عند تجديد الـ access token فقط، لذلك بعد تأكيد البريد على الـ client استدعاء `POST /auth/refresh` (أو تسجيل الدخول مجددًا) ليحصل على claim محدَّث |
 | **الدفع** | ممنوع ضمنيًا لأن الحجز ممنوع |
 | **Forgot Password** | لا يُرسل بريد لإيميل غير موثق — لكن الرد 200 متطابق |
-| **Chat/Video** | لا يُسمح بالانضمام لموعد لم يُدفع ثمنه (chain of guards) |
+| **Chat/Video** | 🔁 `JoinCall` يُقرَّر في **Scheduling** (المشارك + الحالة `Confirmed`/`InProgress`)، والـ chat يعتمد على الـ replica المحلي `AppointmentAccess` في **Communication**؛ موعد لم يُدفع ثمنه لا يصل لحالة `Confirmed` أصلًا |
 
 ---
 
@@ -495,18 +495,20 @@ sequenceDiagram
 
 ```
 ┌─────────────────────────────────────┐
-│  Layer 1: Endpoint Rate Limiting    │  ← .NET Rate Limiter (global per IP)
+│  Layer 1: Endpoint Rate Limiting    │  ← Gateway (YARP + .NET Rate Limiter), per IP
 │  (يحمي جميع endpoints)              │
 ├─────────────────────────────────────┤
-│  Layer 2: Account Lockout           │  ← ASP.NET Core Identity
+│  Layer 2: Account Lockout           │  ← خدمة Identity (ASP.NET Core Identity)
 │  (يحمي حسابات المستخدمين)           │
 ├─────────────────────────────────────┤
-│  Layer 3: Progressive Delays        │  ← Custom middleware
+│  Layer 3: Progressive Delays        │  ← Middleware داخل خدمة Identity
 │  (يُبطئ المهاجم دون lockout كامل)  │
 └─────────────────────────────────────┘
 ```
 
 ### 7.2 Layer 1: Endpoint Rate Limiting (.NET Built-in)
+
+> 🔁 تُنفَّذ هذه الطبقة في **الـ Gateway** (يمكن لـ Identity تكرارها على endpoints الـ auth كحماية إضافية). تنبيهان: (1) يجب ضبط الـ trusted proxy / `X-Forwarded-For` وإلا سيُقاس IP الـ load balancer بدل IP المستخدم. (2) لو شُغِّل الـ Gateway بأكثر من instance تصبح حالة الـ limiter خاصة بكل instance ما لم تُخزَّن في Redis.
 
 ```csharp
 // Program.cs — Fixed Window Limiter
@@ -577,7 +579,7 @@ builder.Services.Configure<IdentityOptions>(options =>
 // إذا > 3 → Response delay = (attempts - 3) * 2 seconds (max 10s)
 ```
 
-هذا يُبطئ brute-force attacks دون التأثير على المستخدم العادي. يُخزن في Redis في v2، لكن في v1 يُخزن في-memory (كافٍ لـ single instance).
+هذا يُبطئ brute-force attacks دون التأثير على المستخدم العادي. يُخزن في Redis في v2، لكن في v1 يُخزن في-memory (كافٍ لـ single instance من خدمة **Identity** — 🔁 تشغيل أكثر من instance منها يتطلب Redis، وإلا تُحسب المحاولات الفاشلة لكل instance على حدة).
 
 ### 7.5 ERD — جدول `FailedLoginAttempts` (للـ audit trail)
 
@@ -658,10 +660,14 @@ X-RateLimit-Remaining: 0
 | 2 | **Token hashing** — كل tokens (refresh, reset, verification) تُخزن كـ SHA256 hash فقط | §2.2, §6.2 |
 | 3 | **Post-password-change session kill** — تغيير كلمة المرور يحذف جميع refresh tokens | §4.2 |
 | 4 | **Reuse detection = nuclear option** — استخدام token مُلغى يُلغي **جميع** tokens في نفس الـ family | §6.4 |
-| 5 | **Email verification gate** — لا حجز/دفع بدون `EmailConfirmed = true` | §3.5 |
+| 5 | **Email verification gate** — لا حجز/دفع بدون `EmailConfirmed = true` (🔁 يُفرض عبر claim في الـ JWT داخل Scheduling) | §3.5 |
 | 6 | **Rate limiting layered** — 3 طبقات: endpoint limiter + account lockout + progressive delays | §7.1 |
 | 7 | **Password policy NIST-based** — 12 chars min, no forced expiry, common password rejection | §5.1 |
-| 8 | **Webhook-style atomicity** — نفس المبدأ المستخدم في Stripe webhook (§Sequence Diagrams) يُطبق هنا: أي عملية تتضمن multiple writes (مثل change password + delete tokens) تكون في transaction واحدة | §4.2, §6.3 |
+| 8 | **Single-service atomicity** — أي عملية تتضمن multiple writes داخل خدمة واحدة (مثل change password + delete tokens في Identity) تكون في transaction واحدة. 🔁 لا يوجد transaction يمتد على أكثر من خدمة (Outbox/Inbox بدلًا منه، README §1.1) | §4.2 |
+| 9 | **RS256 + JWKS** — Identity وحدها تملك المفتاح الخاص؛ باقي الخدمات تتحقق offline؛ لا shared secret | §8.6 |
+| 10 | **Service-to-service auth** — service tokens (audience + scope)، و`/internal/*` لا تمر عبر الـ Gateway | §8.6 |
+| 11 | **لا raw tokens ولا بيانات صحية في الـ events** — الـ outbox والـ broker لا يحملان إلا الحد الأدنى من الـ IDs والحقول | §8.6 |
+| 12 | **Secrets لكل خدمة** — مفتاح توقيع الـ webhook في Payments فقط، ومفتاح تشفير الشات في Communication فقط، ومفتاح الـ LLM في AI فقط | §8.6 |
 
 ---
 
@@ -675,6 +681,39 @@ FCM device tokens (`UserDeviceTokens`) are **not authentication credentials** �
 - **Rotation:** FCM tokens rotate automatically (app reinstall, token refresh). The backend handles replacement via `POST /notifications/device-token`.
 - **No sensitive data in FCM payload:** The FCM message contains only `type`, `appointmentId`, and a display title/body. No PHI (Protected Health Information) is sent via FCM. If the user taps the notification, the app fetches full details via authenticated API call.
 
+## 8.6. الأمان في معمارية الـ Microservices (🔁 جديد)
+
+**JWT: RS256 + JWKS بدل HS256.** كانت الـ shared secret تعمل لخدمة واحدة. مع ست خدمات كان لازم نوزّع الـ secret على كل واحدة، وأي خدمة تُخترق تستطيع توقيع token لأي مستخدم. الآن:
+- **Identity وحدها** تملك المفتاح الخاص وتوقّع الـ access tokens (header يحمل `kid`).
+- تنشر **JWKS endpoint** بالمفاتيح العامة؛ الـ Gateway وكل خدمة يتحققون **offline** (من غير استدعاء Identity في كل request).
+- **Key rotation:** نشر المفتاح الجديد بجانب القديم لمدة صلاحية access token واحدة ثم سحب القديم.
+- الـ claims كما هي: `sub`, `role`, `emailConfirmed`.
+- **حدود معروفة:** التحقق offline يعني أن الـ access token **لا يمكن إلغاؤه قبل انتهائه**. تغيير كلمة المرور أو logout يلغي الـ refresh tokens فقط (§4.2, §6)، وهو نفس سلوك v1 لكنه الآن ينطبق على كل الخدمات. الحل هو صلاحية قصيرة للـ access token، لا قائمة إلغاء مركزية في v1.
+
+**الـ Gateway ليس خط الدفاع الوحيد.** كل خدمة تتحقق من الـ JWT بنفسها وتطبّق **resource ownership** (هل هذا الـ appointment يخص هذا المستخدم؟). الـ Gateway يعمل routing وrate limiting وتحققًا مبدئيًا، لكن خدمة تُستدعى من داخل الشبكة لا تثق بأن الـ Gateway فعل ذلك.
+
+**Service-to-service:**
+- مسارات `/internal/*` **لا يعرضها الـ Gateway أبدًا**، وتعمل داخل شبكة Docker الداخلية فقط.
+- كل خدمة لها client credentials؛ Identity تُصدر **service tokens** قصيرة الصلاحية بـ `aud` = الخدمة الهدف و`scope` = الصلاحية المحددة (مثل `chat:read`). الخدمة ترفض أي token لا يطابق الـ audience أو الـ scope.
+- عزل الشبكة طبقة إضافية وليست بديلًا عن الـ token.
+
+**الـ Replicas ليست authorization.** `ConsultantSnapshot` و`AppointmentAccess` تُستخدم للتصفية السريعة (gating) فقط، وقد تكون متأخرة لحظيًا. القرار النهائي دائمًا للخدمة المالكة للبيانات.
+
+**ما لا يجب أن يمر عبر الـ events:** لا raw tokens (verification / reset / refresh) — لهذا تبقى رسائل الـ auth الإلكترونية داخل Identity ولا تمر عبر الـ broker. لا محتوى رسائل الشات ولا بيانات صحية. الـ event يحمل IDs والحد الأدنى من الحقول. جدول الـ outbox نفسه يستحق نفس حماية قاعدة بياناته.
+
+**الأسرار لكل خدمة، لا أسرار مشتركة:**
+| السر | يُحفظ في |
+|---|---|
+| مفتاح توقيع الـ JWT الخاص | Identity |
+| signing secret لـ Stripe / البوابة الإقليمية | Payments |
+| مفتاح تشفير `ChatMessage.Content` | Communication |
+| مفتاح الـ LLM | AI |
+| credentials قاعدة البيانات (login منفصل لكل خدمة) | كل خدمة لقاعدة بياناتها فقط |
+
+**الـ Webhooks:** التحقق من التوقيع يتم في **Payments** (تملك الـ signing secret)، والـ Gateway يمرر الـ body **كما هو بدون أي تعديل** لأن أي تغيير في الـ raw body يُبطل التوقيع.
+
+**بيانات الـ AI:** يستقبل الـ AI worker نص المحادثة مفكوك التشفير عبر `chat:read` طوال مدة المهمة فقط ولا يخزّن الرسائل الخام، إنما الملخص الناتج. جدول `AISummaries` يحتوي بيانات طبية، فهو من أعلى الجداول حساسية: الوصول لقاعدة `ai` مقصور على خدمة AI، والتشفير at-rest (TDE كحد أدنى) **بند مفتوح لم يُقرَّر بعد**.
+
 ## 9. Out of Scope (v1) — Security
 
 - **2FA/MFA** — v2 (TOTP/SMS)
@@ -685,7 +724,10 @@ FCM device tokens (`UserDeviceTokens`) are **not authentication credentials** �
 - **Session management UI** — v2 ("Log out all other devices")
 - **Security audit log** — v2 (جدول `SecurityEvents` مفصل)
 - **CAPTCHA** — v2 (reCAPTCHA v3 على `/auth/register` و `/auth/forgot-password`)
+- **mTLS / service mesh بين الخدمات** — v2 (v1: service tokens + عزل الشبكة)
+- **Secrets manager (Key Vault / Vault)** — v2 (v1: environment variables / Docker secrets لكل خدمة)
+- **قائمة إلغاء مركزية للـ access tokens** — v2 (v1: صلاحية قصيرة)
 
 ---
 
-**هذا يُغلق كافة الثغرات الأمنية المُحددة.** جميع الوثائق الخمسة الآن متسقة ومتكاملة وجاهزة للـ Implementation.
+**هذا يُغلق الثغرات الأمنية المُحددة.** جميع الوثائق الخمسة محدَّثة لمعمارية الـ Microservices (README §1.1). بند واحد يبقى مفتوحًا عمدًا: تشفير قاعدة بيانات AI at-rest (§8.6).

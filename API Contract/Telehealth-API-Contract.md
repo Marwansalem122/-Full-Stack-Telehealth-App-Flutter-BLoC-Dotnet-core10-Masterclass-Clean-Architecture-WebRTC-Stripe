@@ -2,7 +2,7 @@
 
 **System Design Series · Document 4 of 4** (ERD → Architecture → Sequence Diagrams → **API Contract**)
 **Stack:** ASP.NET Core 10 (Clean Architecture, CQRS/MediatR) + Flutter (Clean Architecture, BLoC)
-**Status:** v8 — synced with README v20 / ERD v1.7: fixed stale "no Admin role" note (Admin now exists in `UserRole`, exempt from XOR by design, never self-registrable); added `POST /consultants/me/stripe-onboarding` + `GET /consultants/me/stripe-onboarding-status` (Stripe path only) with a booking precondition; `providerFees` in the earnings endpoint now reflects actual recorded `Payment.ProviderFee`, not an estimated percentage.
+**Status:** v9 — 🔁 microservices (README §1.1): the public contract is served by the **Gateway** and routed to six services (Section 1.5); behavior behind several endpoints changed (booking and refunds are now cross-service sagas, `GET /consultations/{appointmentId}` is composed by the Gateway), the cancel response now reports a *pending* refund, `JoinCall` gained the waiting state, and a new Section 7 documents the internal service-to-service APIs and the event envelope. Everything not mentioned here is unchanged for clients.
 
 ---
 
@@ -77,6 +77,27 @@ GET /appointments?page=1&pageSize=20
 Two distinct headers are used for two distinct purposes — don't conflate them (see Sequence Diagrams, Document 3):
 - `Idempotency-Key` — client-generated GUID, required on `POST /appointments`. Protects against duplicate appointment creation from a lost response.
 - Stripe's own idempotency key is set **server-side** by the API when calling Stripe — Flutter never talks to Stripe's PaymentIntent creation endpoint directly.
+
+---
+
+### 1.5 Gateway, Routing and Service Ownership
+
+Clients (both Flutter flavors and the Angular admin dashboard) talk **only to the Gateway**. The base URL in Section 1 is the Gateway's. The Gateway validates the JWT (RS256, keys from Identity's JWKS endpoint), applies the rate limits, injects an `X-Correlation-Id` header (returned to the client in every response, and included in error bodies as `traceId`), and routes by **exact path pattern**, not just prefix:
+
+| Public route | Served by |
+|---|---|
+| `/auth/*`, `/auth/password-policy` | **Identity** |
+| `GET/PUT /patients/me`, `GET/PUT /consultants/me`, `GET /consultants` (search), `POST /admin/consultants/{id}/verify` | **Profiles** |
+| `PUT /consultants/me/availability`, `GET /consultants/{id}/availability`, `/appointments` (book, list, get, cancel), `/consultations/{appointmentId}/complete` | **Scheduling** |
+| `GET /consultants/me/earnings`, `POST /consultants/me/payout`, `/consultants/me/stripe-onboarding*`, `/webhooks/stripe`, `/webhooks/regional`, `/admin/payout-ledger*` | **Payments** |
+| `GET /appointments/{id}/messages`, `/notifications*`, `/hubs/telehealth` (WebSocket) | **Communication** |
+| `/ai/*` | **AI** |
+| `GET /consultations/{appointmentId}` | **Gateway composition** of Scheduling (consultation) + AI (summary) |
+
+- `/internal/*` is **never routed** by the Gateway (Section 7).
+- **Webhooks** enter through the Gateway but are verified by Payments (signature check happens in Payments, not at the Gateway).
+- **New failure mode for clients:** when a downstream service is unreachable the Gateway returns `503` with `type: ".../errors/service-unavailable"` and a `Retry-After` header. Safe retries use the same `Idempotency-Key`.
+- **Eventual consistency is visible in a few places** and is part of the contract: a freshly paid appointment may still read `PendingPayment` for a moment before `Confirmed` (clients should show a "confirming payment" state and poll or wait for the `AppointmentConfirmed` SignalR event); a freshly completed consultation may report `aiSummary.status = Pending` before the AI job even exists.
 
 ---
 
@@ -187,13 +208,16 @@ Content-Type: application/json
 }
 ```
 
-**Idempotent retry behavior (see Sequence Diagrams for the full branching logic):**
-- Same `Idempotency-Key`, `PaymentIntent` already exists → `201` with the existing `appointmentId`. Since `StripeClientSecret` is never persisted (Requirements §3.3), the handler calls `GET /v1/payment_intents/{id}` against Stripe to re-retrieve the `clientSecret` before responding. The `status` field reflects the appointment's *current* state — on a retry where the webhook already confirmed payment, this will be `Confirmed` rather than `PendingPayment`.
-- Same `Idempotency-Key`, no `PaymentIntent` yet → resumes and attempts `PaymentIntent` creation again, not a cached response.
+**Idempotent retry behavior (🔁 simplified by the service split — see Sequence Diagrams, Diagram 1):**
+- Scheduling gets or creates the appointment **by `Idempotency-Key`**, then **always** calls Payments' idempotent "create or get payment" with the same key. There is no longer a branch on "does a `PaymentIntent` exist": Payments returns the existing payment (re-retrieving the `clientSecret` from the provider, since it is never persisted) or creates it.
+- The `status` field reflects the appointment's *current* state, so a retry after the payment succeeded returns `Confirmed` once Scheduling has processed `PaymentSucceeded`, or `PendingPayment` if that event has not been processed yet.
+- If Payments is unreachable the response is `503` (nothing half-created on the payment side); the appointment stays `PendingPayment` and the retry resumes cleanly.
 
 ---
 
 ### 3.2 `POST /webhooks/stripe`
+
+> 🔁 Routed by the Gateway to the **Payments** service, which verifies the signature and runs the whole webhook (dedup insert, `Payment = Paid`, ledger entry, outbox row) as one local transaction. The appointment is confirmed afterwards, when Scheduling consumes `PaymentSucceeded`. The request/response contract below is unchanged for the provider.
 
 Implements Sequence Diagrams, Document 3, Diagram 1 (webhook portion) **and** refund confirmation. **Not a normal client endpoint** — called by Stripe, authenticated via signature, not JWT.
 
@@ -209,8 +233,8 @@ Content-Type: application/json
 1. Verify `Stripe-Signature` against the raw body. Invalid signature → `400`, event discarded, nothing written.
 2. Attempt `INSERT` into `StripeWebhookEvents` with the event's `StripeEventId`. Constraint violation → event already processed → `200` immediately, no further action.
 3. New event → process based on event type:
-   - **`payment_intent.succeeded`**: single transaction: `Payment.Status = Paid`, `Appointment.Status = Confirmed`, create `Notification`. Commit. SignalR broadcast to patient.
-   - **`charge.refunded`**: single transaction: `Payment.RefundStatus = Succeeded`, `Payment.RefundedAt = Now`, create `Notification` (to patient: "Your refund has been processed"). Commit. SignalR broadcast to patient.
+   - **`payment_intent.succeeded`** (🔁 one transaction **inside Payments**): `Payment.Status = Paid`, Regional path `PayoutLedgerEntry`, outbox row `PaymentSucceeded`. Commit. Then, asynchronously: Scheduling sets `Appointment = Confirmed`, and Communication creates the notification and broadcasts to the patient.
+   - **`charge.refunded`** (🔁 one transaction inside Payments): `Payment.RefundStatus = Succeeded`, `Payment.RefundedAt = Now`, outbox row `RefundSucceeded`. Commit. Communication then notifies the patient ("Your refund has been processed") and broadcasts.
 
 **Response — `200 OK`** in all "handled" cases (including duplicates) — Stripe interprets anything other than `2xx` as "redeliver later," which is only desired for genuine processing failures, not duplicates.
 ```json
@@ -222,6 +246,8 @@ Content-Type: application/json
 ---
 
 ### 3.3 `POST /consultations/{appointmentId}/complete`
+
+> 🔁 Served by **Scheduling**. The `ConsultationCompleted` event then drives the AI service (job creation) and Communication (state update); the `200` is returned as soon as the completion and its outbox row commit.
 
 Implements Sequence Diagrams, Document 3, Diagram 3.
 
@@ -244,6 +270,8 @@ Implements Sequence Diagrams, Document 3, Diagram 3.
 ---
 
 ### 3.4 `GET /consultations/{appointmentId}`
+
+> 🔁 **Composed by the Gateway** from Scheduling (consultation) and AI (summary). Between completion and the AI job being created, the AI service has no record yet, and the Gateway reports `aiSummary.status = "Pending"` instead of failing. If the AI service is down the consultation data is still returned with `aiSummary.status = "Unavailable"`.
 
 Poll or fetch-on-notification to retrieve the AI summary once ready.
 
@@ -279,7 +307,7 @@ If `AIJob` hasn't completed yet, `aiSummary.status` is `"Pending"` or `"Processi
 // Response 201
 { "userId": "...", "role": "Patient", "emailConfirmed": false }
 ```
-`role` is immutable after registration (Requirements §3.1 — mutual exclusivity enforcement). Registration creates the `User` **and** the corresponding empty `PatientProfile`/`ConsultantProfile` row in the same transaction — not as a separate follow-up call. This keeps the invariant "every `User` has exactly one matching profile" true from the moment registration succeeds, rather than leaving a window where a `User` exists with no profile at all. The profile starts empty/minimal (e.g. `ConsultantProfile.IsVerified = false`, no specialty/bio yet) and is filled in via `PUT /patients/me` / `PUT /consultants/me` afterward.
+`role` is immutable after registration (Requirements §3.1 — mutual exclusivity enforcement). 🔁 Registration commits the `User` and an outbox row `UserRegistered` in the Identity database; **Profiles creates the matching empty profile when it consumes the event** (idempotent on `userId`). The invariant "every `User` has exactly one matching profile" is therefore *eventually* true, and `GET /patients/me` / `GET /consultants/me` create a missing empty profile on demand (role taken from the JWT), so the client never observes the gap (Sequence Diagrams, Diagram 11). The profile starts empty/minimal (e.g. `ConsultantProfile.IsVerified = false`, no specialty/bio yet) and is filled in via `PUT /patients/me` / `PUT /consultants/me` afterward.
 
 **Email verification:** `EmailConfirmed` starts `false`. A verification email is sent automatically on registration. The user cannot book appointments or make payments until `EmailConfirmed = true`. `POST /auth/forgot-password` will not send a reset email to unverified addresses (but still returns the same 200 response to prevent enumeration).
 
@@ -482,16 +510,16 @@ Flutter calls this on registration/change-password screens to display requiremen
 // Response 200
 { "onboardingUrl": "https://connect.stripe.com/setup/e/acct_.../..." }
 ```
-Creates a Stripe Connect Express account for this consultant if one doesn't exist yet (`ConsultantProfile.StripeConnectAccountId` set on first call), and returns a fresh onboarding URL for Stripe's hosted KYC flow. Returns `409` (`type: ".../errors/regional-provider-no-onboarding"`) if `ConsultantProfile.Country` routes through `IPaymentProvider.Regional` — there is no Stripe onboarding concept on that path at all.
+Creates a Stripe Connect Express account for this consultant if one doesn't exist yet (🔁 `ConsultantPaymentAccounts.StripeConnectAccountId` in the **Payments** database, set on first call), and returns a fresh onboarding URL for Stripe's hosted KYC flow. Returns `409` (`type: ".../errors/regional-provider-no-onboarding"`) if the consultant's country routes through `IPaymentProvider.Regional` — there is no Stripe onboarding concept on that path at all.
 
 **`GET /consultants/me/stripe-onboarding-status`** *(Stripe path only)*
 ```json
 // Response 200
 { "complete": false, "requirementsOutstanding": ["individual.verification.document", "external_account"] }
 ```
-Reflects Stripe's own `requirements` object for the connected account (via `GET /v1/accounts/{id}`) — `complete` mirrors `ConsultantProfile.StripeOnboardingComplete`, which is updated by a webhook (`account.updated`) when Stripe confirms all requirements are satisfied, not polled synchronously on every call to this endpoint.
+Reflects Stripe's own `requirements` object for the connected account (via `GET /v1/accounts/{id}`) — `complete` mirrors `ConsultantPaymentAccounts.StripeOnboardingComplete` (Payments), which is updated by a webhook (`account.updated`) when Stripe confirms all requirements are satisfied, not polled synchronously on every call to this endpoint.
 
-> **⚠️ Booking precondition:** `POST /appointments` for a Stripe-path consultant checks `StripeOnboardingComplete = true` before allowing the booking. Returns `409` (`type: ".../errors/consultant-onboarding-incomplete"`) otherwise — a patient should never be able to pay into a consultant account that can't yet receive a payout.
+> **⚠️ Booking precondition:** `POST /appointments` for a Stripe-path consultant checks `PaymentAccountReady` in Scheduling's local `ConsultantSnapshot` (fed by Payments events) before allowing the booking, and Payments re-checks it as defence in depth when the payment is created. Returns `409` (`type: ".../errors/consultant-onboarding-incomplete"`) otherwise — a patient should never be able to pay into a consultant account that can't yet receive a payout.
 
 **`GET /consultants?specialty=Cardiology&page=1`** — public-to-authenticated search, returns only `IsVerified = true` consultants.
 ```json
@@ -599,19 +627,20 @@ Replaces the full weekly schedule (simplest correct semantics for v1 — no part
 
 **`GET /appointments?status=Confirmed&page=1`** — lists the caller's own appointments (as patient or consultant, whichever role they have).
 
-**`POST /appointments/{id}/cancel`**
+**`POST /appointments/{id}/cancel`** *(Scheduling decides the cancellation; Payments performs the refund asynchronously)*
 > **See Requirements §3.2.1 for the complete Refund Policy table.** The following is the API implementation of that policy.
 
 ```json
 // Request
 { "reason": "Schedule conflict" }
-// Response 200 — cancelled WITH refund (more than 24h before)
+// Response 200 — cancelled, refund-eligible (more than 24h before)
 {
   "appointmentId": "...",
   "status": "Cancelled",
   "refund": {
+    "eligible": true,
     "status": "Pending",
-    "message": "Refund initiated. You will receive confirmation shortly."
+    "message": "Refund requested. You will receive confirmation shortly."
   }
 }
 
@@ -623,20 +652,15 @@ Replaces the full weekly schedule (simplest correct semantics for v1 — no part
   "message": "Appointment cancelled. Cancellation within 24 hours is not eligible for refund."
 }
 ```
-`403` if not a participant. `409` if not in `Confirmed` state (can't cancel something already `Completed`/`Cancelled`/`PendingPayment`).
+`403` if not a participant. `409` if not in `Confirmed` state (can't cancel something already `Completed`/`Cancelled`/`PendingPayment`). `503` if Scheduling itself is unavailable (a Payments outage does **not** block cancellation).
 
-**Refund Logic (implementation of Requirements §3.2.1):**
-- If `Now() < ScheduledStartUtc - 24h` (more than 24h before):
-  1. `Appointment.Status = Cancelled`
-  2. `Payment.RefundStatus = Pending`
-  3. Call Stripe API to create refund (`POST /v1/refunds` with `payment_intent` ID)
-  4. Store `StripeRefundId` in `Payment`
-  5. Return `200` with `refund.status = "Pending"`
-  6. Stripe webhook `charge.refunded` later updates `RefundStatus = Succeeded` + `RefundedAt`
-- If `Now() >= ScheduledStartUtc - 24h` (within 24h):
-  1. `Appointment.Status = Cancelled` only
-  2. No refund initiated
-  3. Return `200` with `refund = null`
+**What happens (🔁 two services, no shared transaction — Sequence Diagrams, Diagram 8):**
+1. **Scheduling** (one local transaction): `Appointment = Cancelled` (+ reason, `cancelledBy`, `cancelledAt`) and an outbox row `AppointmentCancelled { refundEligible }`. The `24h` rule (`Now() < ScheduledStartUtc - 24h`) is evaluated **once, here**, and carried in the event.
+2. **Payments** (on the event, idempotent): creates the provider refund (`POST /v1/refunds` on Stripe, the equivalent on the regional gateway) and sets `RefundStatus = Pending` + stores the refund id. On the Regional path the `PayoutLedgerEntry` moves to `Refunded` **in the same Payments transaction**.
+3. The provider's `charge.refunded` webhook later sets `RefundStatus = Succeeded` + `RefundedAt`.
+
+`refund.status = "Pending"` in the response means *refund requested*, not *refund confirmed*. A failed refund is not returned here; it arrives later as a `RefundFailed` notification and is handled by support.
+
 
 **Response — `409 Conflict`** (cancellation window expired — Requirements §8's fixed rule: free cancellation up to 24h before the appointment):
 ```json
@@ -792,6 +816,8 @@ Called on logout or when the user disables push notifications. Removes the token
 
 ## 5. SignalR Hub Contract (`/hubs/telehealth`)
 
+> 🔁 The hub is served by the **Communication** service; the Gateway proxies the WebSocket. Chat authorization uses Communication's local `AppointmentAccess` replica, while `JoinCall` asks **Scheduling** synchronously (Section 7) because it writes arrival timestamps and may start the call.
+
 Implements Sequence Diagrams, Document 3, Diagrams 2 (WebRTC signaling) and the chat delivery side of Diagram 1's "persist first, notify second" pattern. Connection requires the same JWT (`Authorization: Bearer` on the connection handshake).
 
 ### Client → Server methods
@@ -799,7 +825,7 @@ Implements Sequence Diagrams, Document 3, Diagrams 2 (WebRTC signaling) and the 
 | Method | Payload | Behavior |
 |---|---|---|
 | `SendMessage` | `{ appointmentId, content }` | Validates sender is a participant (Requirements §3.4), persists to `ChatMessages`, then broadcasts |
-| `JoinCall` | `{ appointmentId }` | Validates participant + `Appointment.Status ∈ {Confirmed, InProgress}` (Sequence Diagrams, Diagram 2). **Rejects with error if `Appointment.Status = NoShow`** ("This appointment has been marked as no-show and cannot be joined"). On the *first* successful `JoinCall` for a `Confirmed` appointment, transitions `Appointment.Status` to `InProgress`, records `Consultation.PatientJoinedAt` or `Consultation.ConsultantJoinedAt` (depending on caller role), then relays signaling |
+| `JoinCall` | `{ appointmentId }` | Authorization, state validation, arrival timestamps and call start are decided by **Scheduling** through a synchronous internal call (Sequence Diagrams, Diagram 2). Rejected if the caller is not a participant, the status is not in `{Confirmed, InProgress}`, or the appointment is `NoShow` ("This appointment has been marked as no-show and cannot be joined"). If the consultant is still `InProgress` in another consultation the caller receives a **waiting** result (not an error): a `ConsultantRunningBehind` event, then `ConsultantReady` when the prior consultation completes, after which the client re-invokes `JoinCall` (idempotent). `Consultation.StartedAt` and `Appointment = InProgress` are set only when **both** participants have joined. |
 | `SendSignal` | `{ appointmentId, type: "offer"\|"answer"\|"ice-candidate", payload }` | Validates participant + `Appointment.Status ∈ {Confirmed, InProgress}`, then relays SDP/ICE data to the other participant — Hub never inspects or stores payload contents |
 | `LeaveCall` | `{ appointmentId }` | Notifies the other participant the call ended |
 
@@ -809,10 +835,12 @@ Implements Sequence Diagrams, Document 3, Diagrams 2 (WebRTC signaling) and the 
 |---|---|---|
 | `MessageReceived` | `{ senderId, content, messageType, sentAt }` | After a chat message is persisted |
 | `IncomingCall` | `{ appointmentId, fromUserId }` | When the other participant calls `JoinCall` |
+| `ConsultantRunningBehind` | `{ appointmentId }` | The patient's `JoinCall` arrived while the consultant is still in a prior consultation (waiting state) |
+| `ConsultantReady` | `{ appointmentId }` | The prior consultation completed. The waiting patient's client should call `JoinCall` again |
 | `SignalReceived` | `{ type, payload }` | Relayed SDP/ICE from the other participant |
 | `CallEnded` | `{ appointmentId }` | Other participant left or connection dropped |
-| `AppointmentConfirmed` | `{ appointmentId }` | After the Stripe webhook transaction commits (Section 3.2) |
-| `ConsultationSummaryReady` | `{ appointmentId, consultationId }` | After the AI pipeline transaction commits (Sequence Diagrams, Diagram 3) |
+| `AppointmentConfirmed` | `{ appointmentId }` | After Communication consumes `AppointmentConfirmed` from Scheduling and persists the notification (Section 3.2 flow) |
+| `ConsultationSummaryReady` | `{ appointmentId, consultationId }` | After Communication consumes `ConsultationSummaryReady` from the AI service and persists the notification (Sequence Diagrams, Diagram 3) |
 | `NotificationCreated` | `{ notificationId, type, data }` | General-purpose event mirroring any new row in `Notifications` |
 
 **Rejection path:** if `JoinCall` fails authorization/state validation, the server does not raise `IncomingCall` for the other party — the caller instead receives a method-level error via SignalR's built-in invocation exception (no separate "rejected" event needed, since only the caller who gets rejected needs to know).
@@ -838,10 +866,44 @@ Same rejection pattern as `JoinCall` — validation failures return a method-lev
 Consistent with the same "don't add what v1 doesn't need" principle used throughout this series (Architecture Document, Section 15):
 
 - No *general-purpose* Admin endpoints beyond the v1.5 minimal scope (payout ledger review/settlement, consultant verification — see the Admin section above) — full analytics/reporting/user-management stays deferred to v2 (README §3.3.2, Architecture Document §15).
-- No push-notification device-registration endpoint — FCM is v2 (Requirements §3.6).
+- No public access to `/internal/*` and no direct client access to any service or to the broker — everything goes through the Gateway (Section 1.5). (FCM device registration *is* in v1: `POST/DELETE /notifications/device-token`, Communication service.)
 - No file/attachment upload endpoints — Storage is explicitly deferred (Requirements §3.5 / Architecture §19).
 - No `PATCH` partial-update semantics — `PUT` replaces the full resource everywhere in v1, which is simpler to reason about and sufficient at this scale.
 
 ---
 
-**This closes the System Design series.** All four documents — ERD, Architecture, Sequence Diagrams, API Contract — are now mutually consistent and ready to implement against.
+## 7. Internal APIs (service-to-service, not exposed by the Gateway)
+
+These routes exist only on the internal network. They are used where the caller needs the answer immediately; everything else is an event (README §1.1, Architecture §4.5).
+
+**Authentication.** Each service holds its own client credentials. Identity issues **short-lived service tokens** (client-credentials flow) whose audience is the target service and whose scope names the permission (for example `chat:read`). A service rejects any token whose audience or scope does not match, even though the network is already private.
+
+**Resilience policy for every synchronous call:** a short timeout (a few seconds), retries with jitter **only for idempotent calls**, and a circuit breaker. The caller maps a failure to a clear public error (`503` or `502`), never to a partial state.
+
+| Endpoint (service) | Request | Response | Notes |
+|---|---|---|---|
+| `POST /internal/payments` (**Payments**) | `{ appointmentId, patientUserId, consultantUserId, consultantCountry, idempotencyKey }` | `{ paymentId, provider, amount, currency, clientSecret }` | **Create-or-get**, idempotent on `idempotencyKey`. Resolves the provider from the country, applies the consultation price, re-retrieves the `clientSecret` for an existing `PaymentIntent`. `409` if the consultant's payment account is not ready, `502` on provider failure. |
+| `POST /internal/appointments/{appointmentId}/join` (**Scheduling**) | `{ userId }` | `{ state: "waiting" \| "ready" \| "started", otherParticipantUserId }` | Authorizes the participant and status, records the arrival (earliest wins), checks the consultant is not `InProgress` elsewhere, and starts the call when both have arrived. `403` not a participant, `409` wrong status or `NoShow`. |
+| `GET /internal/appointments/{appointmentId}/messages` (**Communication**) | scope `chat:read` | ordered, decrypted messages | Used by the AI worker to build the summary context. Only the AI service's token carries this scope. |
+| `GET /internal/consultants/snapshot?updatedAfter=` (**Profiles**) | — | consultant snapshot rows | Rebuilds `Scheduling.ConsultantSnapshot` (deployment, recovery). |
+| `GET /internal/appointments/access?updatedAfter=` (**Scheduling**) | — | participants + status rows | Rebuilds `Communication.AppointmentAccess`. |
+| `GET /internal/payment-accounts/readiness?updatedAfter=` (**Payments**) | — | readiness rows | Rebuilds the `PaymentAccountReady` part of the consultant snapshot. |
+
+**Event envelope** (every message on the broker):
+
+```json
+{
+  "messageId": "2f1c...",
+  "type": "PaymentSucceeded",
+  "version": 1,
+  "occurredAt": "2026-11-17T10:15:00Z",
+  "correlationId": "7b3d...",
+  "payload": { "paymentId": "...", "appointmentId": "..." }
+}
+```
+
+`messageId` is what every consumer's inbox deduplicates on. Changes to a payload are **additive only**; a breaking change publishes a new `type`/`version` alongside the old one until all consumers have moved. The event catalogue itself lives in README §1.1.
+
+---
+
+**This closes the System Design series.** All five documents — README, ERD, Architecture, Sequence Diagrams, API Contract (plus the Security Deep-Dive, still to be updated for the service split) — describe the microservices design.
